@@ -8,9 +8,9 @@ Three observations on the same machine distinguished connector detection from Wi
 
 | Test on C1 | Embedded controller (EC) | Windows SuperSpeed hub |
 | --- | --- | --- |
-| Boot empty, then insert an aigo U393 | Detected attachment and orientation, reported USB host mode | C1 remained empty |
-| Boot with the same U393 inserted in orientation CC1 | Same host role and USB mode | Enumerated the U393, loaded UASPStor and mounted two partitions |
-| In that working boot, substitute a HIKSEMI drive | Recognized both CC2 and CC1 | No device at CC2, enumerated at CC1 after flipping the plug |
+| Boot empty, then insert a USB drive | Detected attachment and orientation, reported USB host mode | C1 remained empty |
+| Boot with the same drive inserted in orientation CC1 | Same host role and USB mode | Enumerated the drive, loaded UASPStor and mounted two partitions |
+| In that working boot, substitute a second USB drive | Recognized both CC2 and CC1 | No device at CC2, enumerated at CC1 after flipping the plug |
 
 The failure occurred before USB enumeration and drive-letter assignment. This pattern is consistent with the host retaining the routing selected at boot. The investigation did not measure the Intel routing registers directly. C1 is the firmware connector index. CC1 and CC2 describe the two orientations of a plug in that connector.
 

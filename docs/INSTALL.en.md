@@ -1,4 +1,4 @@
-# Install the Pujjogatwin C1 hotplug driver
+# Install the Pujjogatwin USB-C hotplug driver
 
 [简体中文](INSTALL.zh-CN.md) · [How it works](DESIGN.en.md) · [Home](../README.md)
 
@@ -16,7 +16,7 @@ sc.exe query CrosEcBus
 sc.exe query CrosEcTypeC
 ```
 
-The test machine used CoolStar CrosEcBus 2.1.0.0 and CrosEcTypeC 1.0.2.0. CrosEcBus must expose a working EC interface. If missing, obtain and install the Chrome EC package for your board from the upstream project, then check for RUNNING services. This driver relies on the board's PMC.IPCS firmware method and C1 wiring. A matching Intel device ID alone does not establish compatibility. [CoolStar driver distribution](https://github.com/coolstar/driverinstallers/tree/master/crosec)
+The test machine used CoolStar CrosEcBus 2.1.0.0 and CrosEcTypeC 1.0.2.0. CrosEcBus must expose a working EC interface. If missing, obtain and install the Chrome EC package for your board from the upstream project, then check for RUNNING services. This driver relies on the board's PMC.IPCS firmware method and connector wiring. A matching Intel device ID alone does not establish compatibility. [CoolStar driver distribution](https://github.com/coolstar/driverinstallers/tree/master/crosec)
 
 ## 2. Build and test-sign locally
 
@@ -34,11 +34,11 @@ if ($LASTEXITCODE) { throw 'Signing failed' }
 ([Security.Cryptography.X509Certificates.X509Certificate2]::new((Resolve-Path .\pujc1.cer).Path)).Thumbprint
 ```
 
-Record the thumbprint independently. The signer creates a test certificate valid for about three months and uses its private key only in memory. It signs the SYS, generates the CAT, then signs the CAT. The new certificate may show as untrusted on the development machine. Check that Inf2Cat succeeds. Copy `pujc1.cer` and the entire `package` directory to a common folder such as `D:\C1Test` on the target. The package must contain `pujc1.sys`, `pujc1.inf` and `pujc1.cat`. Store these files somewhere other than a drive on C1. Rebuild and re-sign after changing any package file.
+Record the thumbprint independently. The signer creates a test certificate valid for about three months and uses its private key only in memory. It signs the SYS, generates the CAT, then signs the CAT. The new certificate may show as untrusted on the development machine. Check that Inf2Cat succeeds. Copy `pujc1.cer` and the entire `package` directory to a common folder such as `D:\C1Test` on the target. The package must contain `pujc1.sys`, `pujc1.inf` and `pujc1.cat`. Store these files on internal storage or a drive independent of C0 and C1. Rebuild and re-sign after changing any package file.
 
 ## 3. Prepare the target
 
-Safely eject any storage on C1 and unplug it. Leave C1 empty. Open PowerShell as Administrator. Record the existing test-signing setting. If the OS volume uses BitLocker, confirm that you can retrieve your recovery key from another device.
+Safely eject and unplug storage on both USB-C connectors. A charger may remain connected. Open PowerShell as Administrator. Record the existing test-signing setting. If the OS volume uses BitLocker, confirm that you can retrieve your recovery key from another device.
 
 ```powershell
 bcdedit.exe /enum '{current}'
@@ -54,7 +54,7 @@ if ($LASTEXITCODE) { throw 'Boot setting was not changed' }
 
 ## 4. Trust your own test signature and install
 
-Reopen Administrator PowerShell after restarting. Adjust the example path and enter the thumbprint recorded on your build PC in step 2. The commands import the public certificate into two machine stores, then verify the signatures on the SYS and CAT. Record the actual published name (`oemNN.inf`) assigned to this package and the certificate thumbprint for removal. If Windows requests a restart, save your work and restart with C1 empty.
+Reopen Administrator PowerShell after restarting. Adjust the example path and enter the thumbprint recorded on your build PC in step 2. The commands import the public certificate into two machine stores, then verify the signatures on the SYS and CAT. Record the actual published name (`oemNN.inf`) assigned to this package and the certificate thumbprint for removal. If Windows requests a restart, save your work and restart with the connector under test empty.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -79,24 +79,24 @@ if ($LASTEXITCODE -notin 0,3010) { throw "PnPUtil returned $LASTEXITCODE" }
 
 ## 5. Verify empty boot and both plug orientations
 
-Start with C1 empty. Expect service `pujc1` to be RUNNING, device problem code 0 and the published INF recorded above. For an empty port, `C1Observed=1`, `C1Applied=1` and `C1Status=0` indicate that the firmware accepted the disconnect request.
+Start with the connector under test empty. Expect service `pujc1` to be RUNNING, device problem code 0 and the published INF recorded above. For an empty port, its `Observed=1`, `Applied=1` and `Status=0` indicate that the firmware accepted the disconnect request.
 
 ```powershell
 $dev = Get-PnpDevice -PresentOnly | Where-Object InstanceId -like 'ACPI\INTC1026\*'
 Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName DEVPKEY_Device_ProblemCode,DEVPKEY_Device_DriverInfPath,DEVPKEY_Device_Service
 sc.exe query pujc1
 $key = "HKLM:\SYSTEM\CurrentControlSet\Enum\$($dev.InstanceId)\Device Parameters"
-Get-ItemProperty $key | Select-Object C1Observed,C1Applied,C1Status,C1PmcReply
+Get-ItemProperty $key | Select-Object C0*,C1* | Format-List
 Get-Disk | Format-Table Number,FriendlyName,BusType,OperationalStatus
 ```
 
-1. Restart with C1 empty. After sign-in, connect a known-good USB-C drive, wait a few seconds, check its model and read an existing file.
+1. Test each port separately. Restart with that port empty. After sign-in, connect a known-good USB-C drive, wait a few seconds, check its model and read an existing file.
 2. Safely eject and unplug it, wait a few seconds, then reverse the plug in the same port. Repeat the checks. For ordinary USB host operation, the two orientation states are 2 and 3.
-3. Safely eject again and repeat with a second drive. Identify drives by model since Windows assigns the letters. On failure, record the version, device problem code and four C1 fields. For Code 52, check test mode for this boot and the signatures. If the fields stay absent or status remains nonzero, check the EC bus, board and firmware. Formatting a disk cannot fix missing USB enumeration.
+3. Safely eject again and repeat with a second drive. Identify drives by model since Windows assigns the letters. On failure, record the version, device problem code and four fields for the affected port. For Code 52, check test mode for this boot and the signatures. If the fields stay absent or status remains nonzero, check the EC bus, board and firmware. Formatting a disk cannot fix missing USB enumeration.
 
 ## 6. Uninstall and recover
 
-Safely eject any drive on C1. In Administrator PowerShell, use the published name recorded in step 4. Verify its original name is `pujc1.inf` and check its provider and version in the listing below before removing that one package.
+Safely eject any drive on either USB-C port. In Administrator PowerShell, use the published name recorded in step 4. Verify its original name is `pujc1.inf` and check its provider and version in the listing below before removing that one package.
 
 ```powershell
 pnputil.exe /enum-drivers

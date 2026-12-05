@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=12/05/2026,0.1.0.0
+DriverVer=12/05/2026,0.1.1.1
 CatalogFile=pujc1.cat
 PnpLockdown=1
 [Manufacturer]
@@ -33,5 +33,5 @@ KmdfLibraryVersion=1.31
 [SourceDisksFiles]
 pujc1.sys=1
 [Strings]
-Device="Pujjogatwin C1 USB data routing"
+Device="Pujjogatwin USB-C data routing"
 Provider="Pujjogatwin Local Drivers"

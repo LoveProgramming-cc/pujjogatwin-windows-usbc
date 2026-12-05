@@ -15,7 +15,7 @@ if (Test-Path (Join-Path $PSScriptRoot 'pujc1.cer')) { throw 'Use a fresh checko
 $rsa=[RSA]::Create(3072)
 $alg=[HashAlgorithmName]::SHA256
 $padding=[RSASignaturePadding]::Pkcs1
-$request=[CertificateRequest]::new('CN=Pujjogatwin C1 USB Routing Local Test',$rsa,$alg,$padding)
+$request=[CertificateRequest]::new('CN=Pujjogatwin USB-C Routing Local Test',$rsa,$alg,$padding)
 $usages=[OidCollection]::new()
 [void]$usages.Add([Oid]::new('1.3.6.1.5.5.7.3.3'))
 $request.CertificateExtensions.Add([X509EnhancedKeyUsageExtension]::new($usages,$true))

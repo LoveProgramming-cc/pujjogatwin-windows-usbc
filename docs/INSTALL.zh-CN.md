@@ -1,4 +1,4 @@
-# 安装 Pujjogatwin C1 热插拔驱动
+# 安装 Pujjogatwin USB-C 热插拔驱动
 
 [English](INSTALL.en.md) · [工作原理](DESIGN.zh-CN.md) · [首页](../README.md)
 
@@ -16,7 +16,7 @@ sc.exe query CrosEcBus
 sc.exe query CrosEcTypeC
 ```
 
-测试机使用 CoolStar 的 CrosEcBus 2.1.0.0 和 CrosEcTypeC 1.0.2.0。CrosEcBus 必须提供可用的 EC 接口。若尚未安装，在上游为本机取得 Chrome EC 驱动包，安装后确认服务为 RUNNING，再继续。该驱动使用固件中的 PMC.IPCS 方法和本板 C1 接线，不能仅凭相同的 Intel 硬件 ID 推断其他主板兼容。[CoolStar 驱动发布目录](https://github.com/coolstar/driverinstallers/tree/master/crosec)
+测试机使用 CoolStar 的 CrosEcBus 2.1.0.0 和 CrosEcTypeC 1.0.2.0。CrosEcBus 必须提供可用的 EC 接口。若尚未安装，在上游为本机取得 Chrome EC 驱动包，安装后确认服务为 RUNNING，再继续。该驱动使用固件中的 PMC.IPCS 方法和本板的端口接线，不能仅凭相同的 Intel 硬件 ID 推断其他主板兼容。[CoolStar 驱动发布目录](https://github.com/coolstar/driverinstallers/tree/master/crosec)
 
 ## 2. 编译与本地测试签名
 
@@ -34,11 +34,11 @@ if ($LASTEXITCODE) { throw 'Signing failed' }
 ([Security.Cryptography.X509Certificates.X509Certificate2]::new((Resolve-Path .\pujc1.cer).Path)).Thumbprint
 ```
 
-将输出的指纹另行记下。签名脚本创建有效期约三个月的测试证书，私钥仅在进程内使用。它先签 SYS，再生成并签署 CAT；刚生成的证书在开发机尚未受信任时可能显示不受信任。应看到 Inf2Cat 成功。将 `pujc1.cer` 和整个 `package` 目录复制到目标机同一文件夹，例如 `D:\C1Test`。包内须包含 `pujc1.sys`、`pujc1.inf`、`pujc1.cat`。目标机上的文件应放在 C1 以外的存储上。修改包内任何文件后需重新构建签名。
+将输出的指纹另行记下。签名脚本创建有效期约三个月的测试证书，私钥仅在进程内使用。它先签 SYS，再生成并签署 CAT；刚生成的证书在开发机尚未受信任时可能显示不受信任。应看到 Inf2Cat 成功。将 `pujc1.cer` 和整个 `package` 目录复制到目标机同一文件夹，例如 `D:\C1Test`。包内须包含 `pujc1.sys`、`pujc1.inf`、`pujc1.cat`。目标机上的文件应放在 内置盘或独立于两个 USB-C 口的存储上。修改包内任何文件后需重新构建签名。
 
 ## 3. 准备目标机
 
-安全弹出 C1 上的存储设备并拔下，让 C1 空着。以管理员身份打开 PowerShell。保存当前启动项的测试签名状态；系统盘启用 BitLocker 时，先确认自己能从其他设备取得恢复密钥。
+安全弹出两个 USB-C 口上的存储设备并拔下。充电器可以保留。以管理员身份打开 PowerShell。保存当前启动项的测试签名状态；系统盘启用 BitLocker 时，先确认自己能从其他设备取得恢复密钥。
 
 ```powershell
 bcdedit.exe /enum '{current}'
@@ -54,7 +54,7 @@ if ($LASTEXITCODE) { throw 'Boot setting was not changed' }
 
 ## 4. 信任自己的测试签名并安装
 
-重启后重新打开管理员 PowerShell。替换示例路径，输入第 2 步在开发机记录的指纹。两处受信任证书库存入公钥后，逐项检查 SYS 和 CAT 签名。安装成功后，在输出中记下这台机器实际分配的 `oemNN.inf` 及证书指纹，以备回退。若 Windows 要求重启，保存工作并保持 C1 空着重启。
+重启后重新打开管理员 PowerShell。替换示例路径，输入第 2 步在开发机记录的指纹。两处受信任证书库存入公钥后，逐项检查 SYS 和 CAT 签名。安装成功后，在输出中记下这台机器实际分配的 `oemNN.inf` 及证书指纹，以备回退。若 Windows 要求重启，保存工作并保持待测端口空着重启。
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -79,24 +79,24 @@ if ($LASTEXITCODE -notin 0,3010) { throw "PnPUtil returned $LASTEXITCODE" }
 
 ## 5. 验证空口启动与两个方向
 
-先在 C1 空着时执行检查。预期服务 `pujc1` 处于 RUNNING，设备问题代码为 0，绑定的是刚才记录的 INF。空口时 `C1Observed=1`、`C1Applied=1`、`C1Status=0` 表示固件接受了断开请求。
+先让待测端口空着，然后执行检查。预期服务 `pujc1` 处于 RUNNING，设备问题代码为 0，绑定的是刚才记录的 INF。空口时 对应端口的 `Observed=1`、`Applied=1`、`Status=0` 表示固件接受了断开请求。
 
 ```powershell
 $dev = Get-PnpDevice -PresentOnly | Where-Object InstanceId -like 'ACPI\INTC1026\*'
 Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName DEVPKEY_Device_ProblemCode,DEVPKEY_Device_DriverInfPath,DEVPKEY_Device_Service
 sc.exe query pujc1
 $key = "HKLM:\SYSTEM\CurrentControlSet\Enum\$($dev.InstanceId)\Device Parameters"
-Get-ItemProperty $key | Select-Object C1Observed,C1Applied,C1Status,C1PmcReply
+Get-ItemProperty $key | Select-Object C0*,C1* | Format-List
 Get-Disk | Format-Table Number,FriendlyName,BusType,OperationalStatus
 ```
 
-1. C1 空着重启。登录后插入一个已知正常的 USB-C U 盘，等待几秒，检查型号与现有文件能否读取。
+1. 两个口分别测试。保持待测端口空着重启。登录后插入一个已知正常的 USB-C U 盘，等待几秒，检查型号与现有文件能否读取。
 2. 安全弹出、拔下，等几秒，再翻面插回同一个口。重跑上面的检查，普通 USB 主机模式两种方向分别是 2 和 3。
-3. 再安全弹出，换第二块盘读一次。盘符由 Windows 分配，按型号确认。若失败，记录驱动版本、问题代码及四个 C1 字段。代码 52 时重新核对当前启动项测试模式和签名；字段长期缺失或状态不为 0 时，先核对 EC 总线、主板和固件。不要通过格式化磁盘排查端口枚举。
+3. 再安全弹出，换第二块盘读一次。盘符由 Windows 分配，按型号确认。若失败，记录驱动版本、问题代码及该端口的四个字段。代码 52 时重新核对当前启动项测试模式和签名；字段长期缺失或状态不为 0 时，先核对 EC 总线、主板和固件。不要通过格式化磁盘排查端口枚举。
 
 ## 6. 卸载与恢复
 
-安全弹出 C1 上的盘。用管理员 PowerShell 从第 4 步记录找到发布名。在下面列表核对该发布名的原始名称为 `pujc1.inf`、版本和供应商均匹配后，单独移除这个包。
+安全弹出两个 USB-C 口上的盘。用管理员 PowerShell 从第 4 步记录找到发布名。在下面列表核对该发布名的原始名称为 `pujc1.inf`、版本和供应商均匹配后，单独移除这个包。
 
 ```powershell
 pnputil.exe /enum-drivers

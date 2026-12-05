@@ -2,18 +2,23 @@
 #include <wdf.h>
 #include <acpiioct.h>
 
-// Pujjogatwin C1 maps to PMC USB2 port 2 and PMC USB3 port 2.
+// Pujjogatwin firmware maps C0/C1 to PMC USB2 and USB3 port pairs 1/1 and 2/2.
 // All EC transfers below are read-only and use the existing bus driver's lock.
 enum ROUTE { Unknown, Empty, Normal, Flipped, Other };
 typedef struct {
-    WDFTIMER Timer;
-    volatile LONG Running;
     enum ROUTE Applied, Candidate;
-    ULONG Stable, Attempts, WaitTicks;
+    ULONG Stable, Attempts, WaitTicks, MissedSamples;
     NTSTATUS LastResult, LastEcStatus;
     ULONG LastReply;
-} C1_CONTEXT;
-WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(C1_CONTEXT, Ctx)
+} PORT_STATE;
+
+enum { PortCount = 2 };
+typedef struct {
+    WDFTIMER Timer;
+    volatile LONG Running;
+    PORT_STATE Ports[PortCount];
+} DEVICE_CONTEXT;
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, Ctx)
 DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD AddDevice;
 EVT_WDF_DEVICE_D0_ENTRY EnterD0;
@@ -39,7 +44,7 @@ typedef struct {
     UCHAR Data[36];
 } EC_MESSAGE;
 
-static NTSTATUS EcRead(WDFIOTARGET target, ULONG cmd, ULONG version,
+static NTSTATUS EcRead(WDFIOTARGET target, UCHAR port, ULONG cmd, ULONG version,
                        ULONG requestSize, UCHAR *bytes, ULONG length) {
     EC_MESSAGE in = {0}, out = {0};
     WDF_MEMORY_DESCRIPTOR req, res;
@@ -47,21 +52,29 @@ static NTSTATUS EcRead(WDFIOTARGET target, ULONG cmd, ULONG version,
     ULONG_PTR used = 0;
     NTSTATUS status;
     in.Version=version; in.Command=cmd; in.OutSize=requestSize; in.InSize=length;
-    in.Data[0]=1; // PD port C1. The other input bytes request no role/mux changes.
+    in.Data[0]=port; // EC connector index. The other input bytes request no role/mux changes.
     WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&req,&in,FIELD_OFFSET(EC_MESSAGE,Data)+requestSize);
     WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&res,&out,FIELD_OFFSET(EC_MESSAGE,Data)+length);
     WDF_REQUEST_SEND_OPTIONS_INIT(&opt,WDF_REQUEST_SEND_OPTION_TIMEOUT);
     WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&opt,WDF_REL_TIMEOUT_IN_MS(800));
-    status=WdfIoTargetSendIoctlSynchronously(target,NULL,
-        CTL_CODE(0x80ec,0x801,METHOD_BUFFERED,FILE_READ_DATA|FILE_WRITE_DATA),
-        &req,&res,&opt,&used);
+    // CrosEcBus yields to its kernel clients. Back off on a busy bus and retry
+    // the read that failed, without replaying the other EC command.
+    for (ULONG attempt=0; ; ++attempt) {
+        status=WdfIoTargetSendIoctlSynchronously(target,NULL,
+            CTL_CODE(0x80ec,0x801,METHOD_BUFFERED,FILE_READ_DATA|FILE_WRITE_DATA),
+            &req,&res,&opt,&used);
+        if (status!=STATUS_RETRY || attempt==3) break;
+        LARGE_INTEGER delay;
+        delay.QuadPart=-10000LL*(13+17*attempt);
+        KeDelayExecutionThread(KernelMode,FALSE,&delay);
+    }
     if (!NT_SUCCESS(status)) return status;
     if (used != FIELD_OFFSET(EC_MESSAGE,Data)+length || out.Result) return STATUS_DATA_ERROR;
     RtlCopyMemory(bytes,out.Data,length);
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS ReadRoute(WDFDEVICE dev, enum ROUTE *route) {
+static NTSTATUS ReadRoute(WDFDEVICE dev, UCHAR port, enum ROUTE *route) {
     WDFIOTARGET target;
     WDF_IO_TARGET_OPEN_PARAMS open;
     UNICODE_STRING path=RTL_CONSTANT_STRING(L"\\Device\\CrosEC");
@@ -72,12 +85,12 @@ static NTSTATUS ReadRoute(WDFDEVICE dev, enum ROUTE *route) {
     open.ShareAccess=FILE_SHARE_READ|FILE_SHARE_WRITE;
     status=WdfIoTargetOpen(target,&open);
     if (NT_SUCCESS(status)) {
-        status=EcRead(target,0x101,1,4,pd,sizeof(pd));
+        status=EcRead(target,port,0x101,1,4,pd,sizeof(pd));
         if (NT_SUCCESS(status)) {
             if (!(pd[0]&2)) *route=Empty;
             else if ((pd[1]&3)!=3 || pd[2]>1) *route=Other;
             else {
-                status=EcRead(target,0x11a,0,1,&mux,1);
+                status=EcRead(target,port,0x11a,0,1,&mux,1);
                 if (NT_SUCCESS(status)) {
                     if (mux==(pd[2]?5:1)) *route=pd[2]?Flipped:Normal;
                     else *route=Other; // Alternate modes and transitions belong to firmware.
@@ -91,7 +104,7 @@ static NTSTATUS ReadRoute(WDFDEVICE dev, enum ROUTE *route) {
 }
 
 // Use the serialized firmware method on this PMC PDO. No raw MMIO or general-purpose interface.
-static NTSTATUS SetRoute(WDFDEVICE dev, enum ROUTE route, ULONG *reply) {
+static NTSTATUS SetRoute(WDFDEVICE dev, UCHAR port, enum ROUTE route, ULONG *reply) {
     ULONG input[32]={0}, output[64]={0}, args[7]={0xa7,0,2,0,0,0,0};
     PACPI_EVAL_INPUT_BUFFER_COMPLEX in=(PVOID)input;
     PACPI_EVAL_OUTPUT_BUFFER out=(PVOID)output;
@@ -100,7 +113,11 @@ static NTSTATUS SetRoute(WDFDEVICE dev, enum ROUTE route, ULONG *reply) {
     ULONG_PTR used=0;
     ULONG i, size;
     NTSTATUS status;
-    args[3]=(route==Empty)?0x0221:((route==Flipped)?0x6220:0x0220);
+    const ULONG pmcPort = port + 1;
+    // Both port numbers are one-based in the PMC connect/disconnect message.
+    args[3] = (pmcPort << 8) | (pmcPort << 4);
+    if (route == Empty) args[3] |= 1;
+    if (route == Flipped) args[3] |= (1u << 13) | (1u << 14);
     in->Signature=ACPI_EVAL_INPUT_BUFFER_COMPLEX_SIGNATURE;
     RtlCopyMemory(in->MethodName,"IPCS",4);
     in->ArgumentCount=7;
@@ -137,46 +154,54 @@ static NTSTATUS SetRoute(WDFDEVICE dev, enum ROUTE route, ULONG *reply) {
     return (*reply & 0x10000)?STATUS_DEVICE_NOT_READY:STATUS_SUCCESS;
 }
 
-static void Record(WDFDEVICE dev, NTSTATUS status, ULONG reply) {
-    C1_CONTEXT *ctx=Ctx(dev);
+static void Record(WDFDEVICE dev, UCHAR port, NTSTATUS status, ULONG reply) {
+    PORT_STATE *ctx=&Ctx(dev)->Ports[port];
     WDFKEY key;
-    DECLARE_CONST_UNICODE_STRING(state,L"C1Observed");
-    DECLARE_CONST_UNICODE_STRING(applied,L"C1Applied");
-    DECLARE_CONST_UNICODE_STRING(result,L"C1Status");
-    DECLARE_CONST_UNICODE_STRING(raw,L"C1PmcReply");
+    static const UNICODE_STRING names[PortCount][4] = {
+        { RTL_CONSTANT_STRING(L"C0Observed"), RTL_CONSTANT_STRING(L"C0Applied"),
+          RTL_CONSTANT_STRING(L"C0Status"), RTL_CONSTANT_STRING(L"C0PmcReply") },
+        { RTL_CONSTANT_STRING(L"C1Observed"), RTL_CONSTANT_STRING(L"C1Applied"),
+          RTL_CONSTANT_STRING(L"C1Status"), RTL_CONSTANT_STRING(L"C1PmcReply") }
+    };
     if (NT_SUCCESS(WdfDeviceOpenRegistryKey(dev,PLUGPLAY_REGKEY_DEVICE,KEY_SET_VALUE,
                                             WDF_NO_OBJECT_ATTRIBUTES,&key))) {
-        WdfRegistryAssignULong(key,&state,ctx->Candidate);
-        WdfRegistryAssignULong(key,&applied,ctx->Applied);
-        WdfRegistryAssignULong(key,&result,(ULONG)status);
-        WdfRegistryAssignULong(key,&raw,reply);
+        WdfRegistryAssignULong(key,&names[port][0],ctx->Candidate);
+        WdfRegistryAssignULong(key,&names[port][1],ctx->Applied);
+        WdfRegistryAssignULong(key,&names[port][2],(ULONG)status);
+        WdfRegistryAssignULong(key,&names[port][3],reply);
         WdfRegistryClose(key);
     }
 }
 
-void Poll(WDFTIMER timer) {
-    WDFDEVICE dev=(WDFDEVICE)WdfTimerGetParentObject(timer);
-    C1_CONTEXT *ctx=Ctx(dev);
+static void UpdatePort(WDFDEVICE dev, UCHAR port) {
+    PORT_STATE *ctx=&Ctx(dev)->Ports[port];
     enum ROUTE state=Unknown;
-    NTSTATUS status=ReadRoute(dev,&state);
+    NTSTATUS status=ReadRoute(dev,port,&state);
     ULONG reply=ctx->LastReply;
     BOOLEAN report=FALSE;
+    // Preserve a recent observation over a transient EC busy return. Re-arm
+    // debounce after repeated misses and report sustained read failures.
+    if (status==STATUS_RETRY && ctx->MissedSamples<2) {
+        ctx->MissedSamples++;
+        return;
+    }
+    if (NT_SUCCESS(status)) ctx->MissedSamples=0;
     if (status!=ctx->LastEcStatus) { ctx->LastEcStatus=status; report=TRUE; }
     if (NT_SUCCESS(status)) {
         if (state!=ctx->Candidate) {
             ctx->Candidate=state; ctx->Stable=0; ctx->Attempts=0; ctx->WaitTicks=0; report=TRUE;
         } else if (ctx->Stable<2) ctx->Stable++;
         if (ctx->Stable>=1 && state!=ctx->Applied) {
-            if (state==Other) ctx->Applied=Other;
+            if (state==Other) { ctx->Applied=Other; report=TRUE; }
             else if (ctx->WaitTicks) ctx->WaitTicks--;
             else if (ctx->Attempts<3) {
                 // If a fast reversal was sampled without seeing detach, clear the old route first.
                 if ((ctx->Applied==Normal && state==Flipped) ||
                     (ctx->Applied==Flipped && state==Normal)) {
-                    status=SetRoute(dev,Empty,&reply);
+                    status=SetRoute(dev,port,Empty,&reply);
                     if (NT_SUCCESS(status)) ctx->Applied=Empty;
                 }
-                if (NT_SUCCESS(status)) status=SetRoute(dev,state,&reply);
+                if (NT_SUCCESS(status)) status=SetRoute(dev,port,state,&reply);
                 if (NT_SUCCESS(status)) ctx->Applied=state;
                 ctx->Attempts++; ctx->WaitTicks=3; report=TRUE;
             }
@@ -184,24 +209,36 @@ void Poll(WDFTIMER timer) {
     } else { ctx->Stable=0; }
     if (report) {
         ctx->LastResult=status; ctx->LastReply=reply;
-        Record(dev,status,reply);
+        Record(dev,port,status,reply);
+    }
+}
+
+void Poll(WDFTIMER timer) {
+    WDFDEVICE dev=(WDFDEVICE)WdfTimerGetParentObject(timer);
+    DEVICE_CONTEXT *ctx=Ctx(dev);
+    for (UCHAR port=0; port<PortCount; ++port) {
+        if (!InterlockedCompareExchange(&ctx->Running,1,1)) return;
+        UpdatePort(dev,port);
     }
     if (InterlockedCompareExchange(&ctx->Running,1,1))
         WdfTimerStart(timer,WDF_REL_TIMEOUT_IN_MS(500));
 }
 
 NTSTATUS EnterD0(WDFDEVICE dev,WDF_POWER_DEVICE_STATE previous) {
-    C1_CONTEXT *ctx=Ctx(dev);
+    DEVICE_CONTEXT *ctx=Ctx(dev);
     UNREFERENCED_PARAMETER(previous);
-    ctx->Applied=Unknown;ctx->Candidate=Unknown;ctx->Stable=0;
-    ctx->Attempts=0;ctx->WaitTicks=0; ctx->LastResult=STATUS_PENDING;ctx->LastEcStatus=STATUS_PENDING;
-    ctx->LastReply=0xffffffff;
+    RtlZeroMemory(ctx->Ports,sizeof(ctx->Ports));
+    for (UCHAR port=0; port<PortCount; ++port) {
+        ctx->Ports[port].LastResult=STATUS_PENDING;
+        ctx->Ports[port].LastEcStatus=STATUS_PENDING;
+        ctx->Ports[port].LastReply=0xffffffff;
+    }
     InterlockedExchange(&ctx->Running,1);
     WdfTimerStart(ctx->Timer,WDF_REL_TIMEOUT_IN_MS(500));
     return STATUS_SUCCESS;
 }
 NTSTATUS ExitD0(WDFDEVICE dev,WDF_POWER_DEVICE_STATE next) {
-    C1_CONTEXT *ctx=Ctx(dev);
+    DEVICE_CONTEXT *ctx=Ctx(dev);
     UNREFERENCED_PARAMETER(next);
     InterlockedExchange(&ctx->Running,0);
     WdfTimerStop(ctx->Timer,TRUE);
@@ -218,7 +255,7 @@ NTSTATUS AddDevice(WDFDRIVER driver,PWDFDEVICE_INIT init) {
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&power);
     power.EvtDeviceD0Entry=EnterD0;power.EvtDeviceD0Exit=ExitD0;
     WdfDeviceInitSetPnpPowerEventCallbacks(init,&power);
-    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs,C1_CONTEXT);
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs,DEVICE_CONTEXT);
     status=WdfDeviceCreate(&init,&attrs,&dev);
     if (!NT_SUCCESS(status)) return status;
     WDF_TIMER_CONFIG_INIT(&timer,Poll);

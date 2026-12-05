@@ -1,0 +1,7 @@
+/package/
+/obj/
+*.cer
+*.pfx
+*.p12
+*.etl
+*.log
